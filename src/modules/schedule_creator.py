@@ -360,8 +360,13 @@ class ScheduleCreator:
         do not treat it as an escape, so callers on Windows pass
         *allow_backslash*; the other control operators remain rejected there.
 
-        The command must also tokenize successfully with
-        ``shlex.split(command, posix=True)`` and produce at least one token.
+        The command must also tokenize successfully and produce at least one
+        token. On POSIX the token stream is built with
+        ``shlex.split(command, posix=True)``; when *allow_backslash* is set
+        it is built with ``posix=False`` instead, because POSIX mode treats
+        backslash as an escape character and would raise ``ValueError`` for a
+        valid Windows command line whose argument ends in a separator
+        (for example ``cmd /c dir C:\\``).
 
         Validation is a conservative raw-character blacklist applied before
         tokenization, so a quoted metacharacter (for example
@@ -384,7 +389,11 @@ class ScheduleCreator:
             if ch in rejected:
                 return False
         try:
-            tokens = shlex.split(command, posix=True)
+            # POSIX mode treats backslash as an escape character, so a valid
+            # Windows command line ending in a separator would raise ValueError
+            # and be wrongly rejected. There backslash is a literal path
+            # separator, so tokenize without escapes.
+            tokens = shlex.split(command, posix=not allow_backslash)
         except ValueError:
             return False
         if not tokens:

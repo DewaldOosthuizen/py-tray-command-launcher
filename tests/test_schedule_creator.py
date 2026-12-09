@@ -429,6 +429,14 @@ def test_validate_command_allows_backslash_for_windows_paths():
     assert (
         ScheduleCreator.validate_command("python C:\\scripts\\run.py", allow_backslash=True) is True
     )
+    # An argument ending in a separator must tokenize as well, not just be scanned.
+    assert ScheduleCreator.validate_command("cmd /c dir C:\\", allow_backslash=True) is True
+    assert ScheduleCreator.validate_command('cmd /c "C:\\dir\\"', allow_backslash=True) is True
+    # Rejected operators stay rejected even when the argument ends in a separator.
+    assert (
+        ScheduleCreator.validate_command("cmd /c dir C:\\ & echo pwned", allow_backslash=True)
+        is False
+    )
     # The other operators remain rejected even with backslashes allowed.
     assert ScheduleCreator.validate_command("echo hi > out.txt", allow_backslash=True) is False
     assert ScheduleCreator.validate_command("echo a; rm -rf /", allow_backslash=True) is False
@@ -528,6 +536,30 @@ def test_create_windows_task_accepts_backslash_paths():
     args = mock_run.call_args.args[0]
     assert args[args.index("/tn") + 1] == "PyTrayLauncher_Backup"
     assert args[args.index("/tr") + 1] == "C:\\tools\\backup.cmd"
+
+
+def test_create_windows_task_accepts_backslash_path_ending_in_separator():
+    """A Windows command line ending in a separator must reach schtasks unchanged.
+
+    Regression for the POSIX shlex tokenization: a trailing backslash used to
+    raise ValueError before the command could be validated.
+    """
+    svc = MagicMock()
+    creator = ScheduleCreator(svc)
+    command = "cmd /c dir C:\\"
+    cmd_info = {"label": "ListDrive", "command": command}
+    ok_result = MagicMock(returncode=0, stdout="", stderr="")
+
+    with (
+        patch("modules.schedule_creator.sys.platform", "win32"),
+        patch("modules.schedule_creator.subprocess.run", return_value=ok_result) as mock_run,
+        patch("modules.schedule_creator.QMessageBox"),
+    ):
+        result = creator.create_schedule(cmd_info, 9, 0, ["Monday"])
+
+    assert result is True
+    args = mock_run.call_args.args[0]
+    assert args[args.index("/tr") + 1] == command
 
 
 def test_create_schedule_accepts_glob_command():
