@@ -252,6 +252,11 @@ safe glob characters in a command but are not valid in a Windows task name, so a
 label containing them cannot be scheduled as a Windows task. Deletion uses
 `validate_task_name_for_deletion`, which allows `"`, `/` and `:` so tasks created
 before that check existed can still be removed; `*` and `?` remain rejected there.
+A task name containing globs may already exist: names were validated with
+`validate_command` between 46fb51d and 535a8af, and a hand-edited `commands.json`
+can contain them. Such legacy tasks are not deleted through the app because
+schtasks might expand wildcards and delete more than one task (that behavior
+could not be verified here), so they must be deleted outside the app.
 
 ---
 

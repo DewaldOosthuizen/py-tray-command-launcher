@@ -20,8 +20,13 @@ _WINDOWS_TASK_NAME_FORBIDDEN = set('<>:"/\\|?*')
 # check only started rejecting with the glob fix (", /, :). Tasks created
 # before that fix may contain them and must stay deletable; deletion passes
 # the name to schtasks as a single argv element, so schtasks decides whether
-# it exists. '*' and '?' stay rejected because they were never accepted in
-# task names and schtasks may expand them, risking more than one deletion.
+# it exists. '*' and '?' stay rejected even though a task containing them may
+# exist: _create_windows_task validated names with validate_command between
+# 46fb51d and 535a8af, so glob characters were accepted then, and a
+# hand-edited commands.json can contain them. Deleting them is blocked
+# conservatively because schtasks might expand wildcards and delete more than
+# one task, but that behavior could not be verified on this platform; such
+# legacy tasks must be deleted outside the app.
 _WINDOWS_TASK_NAME_DELETION_FORBIDDEN = _WINDOWS_TASK_NAME_FORBIDDEN - {'"', "/", ":"}
 
 
@@ -439,9 +444,14 @@ class ScheduleCreator:
         reinterpreted. ``"``, ``/`` and ``:`` are deliberately allowed here
         because tasks created before :meth:`validate_task_name` existed may
         contain them, and rejecting them on this path would make those tasks
-        undeletable. ``*`` and ``?`` stay rejected: they were never accepted
-        in task names, and schtasks may expand them, risking more than one
-        deletion.
+        undeletable. ``*`` and ``?`` stay rejected even though a name
+        containing them can exist: ``_create_windows_task`` validated names
+        with :meth:`validate_command` between 46fb51d and 535a8af, so glob
+        characters were accepted then, and a hand-edited commands.json can
+        contain them. Deleting them is blocked conservatively because
+        schtasks might expand wildcards and delete more than one task, but
+        that behavior could not be verified on this platform; such legacy
+        tasks must be deleted outside the app.
 
         Args:
             name: The stored task name, typically ``PyTrayLauncher_<label>``.

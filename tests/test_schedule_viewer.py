@@ -210,12 +210,14 @@ def test_delete_linux_cron_job_preserves_new_entry_same_name():
 
 
 def test_delete_linux_cron_job_rejects_malformed_name():
+    """A name containing a newline would corrupt the crontab comment marker,
+    so it must be rejected before any crontab is written."""
     from modules.schedule_viewer import ScheduleViewer
 
     svc = MagicMock()
     viewer = ScheduleViewer(svc)
     schedule = {
-        "name": "bad;name",
+        "name": "bad\nname",
         "command": "/bin/true",
         "schedule": "09:30",
         "cron_line": "30 9 * * 1 /bin/true",
@@ -224,6 +226,54 @@ def test_delete_linux_cron_job_rejects_malformed_name():
 
     with pytest.raises(ValueError):
         viewer._delete_linux_cron_job(schedule)
+
+
+def test_delete_linux_cron_job_accepts_metacharacter_name():
+    """A label containing shell metacharacters is safe: it is written into a
+    comment marker and matched literally, so deletion must still work. The
+    label is not a shell command and must not be rejected by the command
+    blacklist."""
+    from modules.schedule_viewer import ScheduleViewer
+
+    svc = MagicMock()
+    viewer = ScheduleViewer(svc)
+
+    schedule = {
+        "name": "Backup; nightly",
+        "command": "/bin/true",
+        "schedule": "09:30",
+        "cron_line": "30 9 * * 1 /bin/true",
+    }
+
+    canned_crontab = (
+        "# py-tray-command-launcher: 'Backup; nightly'\n30 9 * * 1 /bin/true\n0 7 * * 1 /bin/keep\n"
+    )
+
+    captured = {}
+
+    def fake_run(cmd, **kwargs):
+        result = MagicMock()
+        if cmd[:2] == ["crontab", "-l"]:
+            result.returncode = 0
+            result.stdout = canned_crontab
+            result.stderr = ""
+        elif cmd[0] == "crontab" and isinstance(cmd[1], str) and cmd[1].endswith(".cron"):
+            with open(cmd[1]) as f:
+                captured["written"] = f.read()
+            result.returncode = 0
+            result.stderr = ""
+        else:
+            result.returncode = 0
+            result.stderr = ""
+        return result
+
+    with patch("modules.schedule_viewer.subprocess.run", side_effect=fake_run):
+        viewer._delete_linux_cron_job(schedule)
+
+    written = captured["written"]
+    assert "# py-tray-command-launcher: 'Backup; nightly'" not in written
+    assert "30 9 * * 1 /bin/true" not in written
+    assert "0 7 * * 1 /bin/keep" in written
 
 
 def test_delete_linux_cron_job_rejects_malformed_cron_line():

@@ -472,7 +472,11 @@ def test_validate_task_name_accepts_normal_names():
 
 def test_validate_task_name_for_deletion_allows_legacy_characters():
     """Deletion must stay possible for tasks created before the task-name check
-    rejected '"', '/' and ':'."""
+    rejected '"', '/' and ':'. Globs were accepted between 46fb51d and 535a8af
+    (names were validated with validate_command), so glob-named tasks can exist
+    from that window or in hand-edited commands.json; they stay rejected on
+    deletion because schtasks might expand them, and must be deleted outside
+    the app."""
     assert ScheduleCreator.validate_task_name_for_deletion('PyTrayLauncher_a"b') is True
     assert ScheduleCreator.validate_task_name_for_deletion("PyTrayLauncher_a/b") is True
     assert ScheduleCreator.validate_task_name_for_deletion("PyTrayLauncher_a:b") is True

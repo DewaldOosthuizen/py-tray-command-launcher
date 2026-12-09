@@ -25,6 +25,22 @@ from PyQt6.QtWidgets import (
 logger = logging.getLogger(__name__)
 
 
+def _valid_linux_cron_label(name: str) -> bool:
+    """Return True if *name* can be embedded in a crontab comment marker.
+
+    The label is only written into a comment and matched literally, so shell
+    metacharacters such as ';', '$' or '`' are allowed and do not need the
+    shell-command blacklist. Newlines and other control characters are
+    rejected because they would corrupt the crontab structure and the marker
+    comparison.
+    """
+    if not isinstance(name, str) or not name.strip():
+        return False
+    if "\n" in name or "\r" in name:
+        return False
+    return all(ord(ch) >= 32 for ch in name)
+
+
 class ScheduleViewer:
     """Handles viewing, editing, and deleting scheduled tasks/cron jobs."""
 
@@ -385,7 +401,8 @@ class ScheduleViewer:
 
         from modules.schedule_creator import ScheduleCreator
 
-        if schedule.get("name") and not ScheduleCreator.validate_command(str(schedule.get("name"))):
+        label = schedule.get("name")
+        if label and not _valid_linux_cron_label(label):
             raise ValueError("Invalid task name")
         if target_cron_line and not ScheduleCreator._validate_cron_expression(target_cron_line):
             raise ValueError("Invalid cron line")
