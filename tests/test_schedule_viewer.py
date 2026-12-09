@@ -241,3 +241,35 @@ def test_delete_linux_cron_job_rejects_malformed_cron_line():
 
     with pytest.raises(ValueError):
         viewer._delete_linux_cron_job(schedule)
+
+
+def test_delete_windows_task_rejects_glob_task_name():
+    """A Windows task name containing a glob must not reach schtasks /delete."""
+    import pytest
+
+    from modules.schedule_viewer import ScheduleViewer
+
+    svc = MagicMock()
+    viewer = ScheduleViewer(svc)
+    schedule = {"name": "PyTrayLauncher_Backup_*", "type": "windows_task"}
+
+    with patch("modules.schedule_viewer.subprocess.run") as mock_run:
+        with pytest.raises(ValueError):
+            viewer._delete_windows_task(schedule)
+
+    mock_run.assert_not_called()
+
+
+def test_delete_windows_task_accepts_valid_task_name():
+    from modules.schedule_viewer import ScheduleViewer
+
+    svc = MagicMock()
+    viewer = ScheduleViewer(svc)
+    schedule = {"name": "PyTrayLauncher_Backup", "type": "windows_task"}
+    ok_result = MagicMock(returncode=0, stdout="", stderr="")
+
+    with patch("modules.schedule_viewer.subprocess.run", return_value=ok_result) as mock_run:
+        viewer._delete_windows_task(schedule)
+
+    args = mock_run.call_args.args[0]
+    assert args[args.index("/tn") + 1] == "PyTrayLauncher_Backup"

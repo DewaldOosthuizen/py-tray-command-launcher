@@ -11,6 +11,11 @@ from PyQt6.QtWidgets import QDialog, QMessageBox
 
 logger = logging.getLogger(__name__)
 
+# Characters Windows rejects in scheduled-task names. These are checked
+# separately from the command blacklist because "*" and "?" are legitimate
+# glob characters in a shell command but invalid in a task name.
+_WINDOWS_TASK_NAME_FORBIDDEN = set('<>:"/\\|?*')
+
 
 class ScheduleCreator:
     """Handles the creation of scheduled tasks/cron jobs for commands."""
@@ -44,7 +49,11 @@ class ScheduleCreator:
         """Create a scheduled task based on the platform."""
         try:
             command = command_info.get("command", "")
-            if not self.validate_command(command):
+            # Windows command lines use backslashes as path separators; POSIX
+            # shells treat them as escape characters, so the blacklist stays
+            # strict there.
+            allow_backslash = sys.platform == "win32"
+            if not self.validate_command(command, allow_backslash=allow_backslash):
                 QMessageBox.critical(
                     None,
                     "Error",
@@ -63,8 +72,8 @@ class ScheduleCreator:
         task_name = f"PyTrayLauncher_{command_info['label'].replace(' ', '_')}"
         from modules.schedule_creator import ScheduleCreator
 
-        if not ScheduleCreator.validate_command(task_name):
-            raise ValueError("Invalid task name")
+        if not ScheduleCreator.validate_task_name(task_name):
+            raise ValueError("Task name contains characters that are not allowed on Windows")
         command = command_info["command"]
 
         # Convert days to Windows format
@@ -326,31 +335,43 @@ class ScheduleCreator:
         return True
 
     @staticmethod
-    def validate_command(command) -> bool:
-        """Return True if *command* is safe to schedule.
+    def validate_command(command, allow_backslash: bool = False) -> bool:
+        """Return True if *command* is safe to schedule as a shell command.
 
         The payload must be a non-empty string without newlines or carriage
         returns. Before tokenization it is scanned for the rejected characters:
         semicolon, ampersand, pipe, dollar, backtick, parentheses, braces,
-        angle brackets, exclamation mark and backslash. A backslash is rejected
-        even though it could otherwise escape a quote. ``*``, ``?``, ``[`` and
-        ``]`` are pathname glob metacharacters and are allowed: the scheduler's
-        shell performs the expansion at execution time, so they are not
-        injection operators. The command must also tokenize successfully with
+        angle brackets, exclamation mark and, unless *allow_backslash* is set,
+        backslash. ``*``, ``?``, ``[`` and ``]`` are pathname glob
+        metacharacters and are allowed: the scheduler's shell performs the
+        expansion at execution time, so they are not injection operators.
+
+        Backslash is rejected on POSIX because it is a shell escape character
+        and can change how the raw scan relates to what the shell actually
+        executes. Windows command lines use backslash as a path separator and
+        do not treat it as an escape, so callers on Windows pass
+        *allow_backslash*; the other control operators remain rejected there.
+
+        The command must also tokenize successfully with
         ``shlex.split(command, posix=True)`` and produce at least one token.
 
         Validation is a conservative raw-character blacklist applied before
         tokenization, so a quoted metacharacter (for example
         ``echo 'a;b'``) is rejected even though the shell would treat it as a
         literal; tokenization-aware parsing would be required to support that.
+
+        Note: this validates a *command*, not a task name. Task names are
+        checked with :meth:`validate_task_name`, because Windows reserved
+        characters such as ``*`` and ``?`` are legitimate glob characters in
+        a command but invalid in a scheduled-task name.
         """
         if not isinstance(command, str) or not command.strip():
             return False
         if "\n" in command or "\r" in command:
             return False
-        rejected = set("; &|$`(){ }<> !\\")
-        # Remove accidental space
-        rejected.discard(" ")
+        rejected = set(";&|$`(){}<>!")
+        if not allow_backslash:
+            rejected.add("\\")
         for ch in command:
             if ch in rejected:
                 return False
@@ -361,6 +382,29 @@ class ScheduleCreator:
         if not tokens:
             return False
         return True
+
+    @staticmethod
+    def validate_task_name(name) -> bool:
+        """Return True if *name* is acceptable as a Windows scheduled-task name.
+
+        Task names reject the Windows reserved characters ``< > : " / \\ | ? *``
+        and control characters, and must be non-blank. This is intentionally
+        stricter than :meth:`validate_command` for ``*`` and ``?``: those are
+        safe glob characters in a command line but are not valid in a task name.
+
+        Args:
+            name: The candidate task name (typically ``PyTrayLauncher_<label>``).
+
+        Returns:
+            True when *name* can be passed to ``schtasks /tn``.
+        """
+        if not isinstance(name, str) or not name.strip():
+            return False
+        if "\n" in name or "\r" in name:
+            return False
+        if any(ord(ch) < 32 for ch in name):
+            return False
+        return not any(ch in name for ch in _WINDOWS_TASK_NAME_FORBIDDEN)
 
     @staticmethod
     def _human_cron(minute: int, hour: int, days: list) -> str:

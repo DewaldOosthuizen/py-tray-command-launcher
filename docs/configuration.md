@@ -225,7 +225,11 @@ Day/time variations: `/d` accepts comma-separated day abbreviations (`MON`..`SUN
 Placeholders and fields:
 
 - `/tn` — task name derived from the command label (`PyTrayLauncher_<Label>`),
-  spaces replaced with underscores; must pass `validate_command`.
+  spaces replaced with underscores; must pass `validate_task_name`, which rejects
+  the Windows reserved characters `< > : " / \ | ? *` and control characters. A
+  label containing glob characters such as `*` or `?` therefore cannot be
+  scheduled as a Windows task, even though those characters are allowed in the
+  command itself.
 - `/tr` — the command string exactly as stored in `commands.json` (must not
   contain rejected shell-control characters; not shell-quoted).
 - `/sc weekly` — fixed schedule type.
@@ -236,6 +240,10 @@ Placeholders and fields:
 Limitations:
 
 - Commands cannot use shell operators (`;`, `&`, `|`, etc.); see `ScheduleCreator.validate_command`.
+- Backslashes are rejected in POSIX commands (they are POSIX escape characters)
+  but accepted in Windows command lines, where they separate path components.
+- Task names are validated separately by `ScheduleCreator.validate_task_name`
+  and reject the Windows reserved characters, including `*` and `?`.
 - `{promptInput}` is not expanded for scheduled entries; the command runs verbatim.
 - Only weekly schedules are supported.
 - Creating tasks may require appropriate privileges depending on system policy.
