@@ -233,15 +233,20 @@ Open **View Schedules** to see a list of all scheduled commands. Remove a schedu
 ### Safe scheduling
 
 Scheduled command payloads are validated before being handed to the scheduler.
-The command is tokenized and shell control operators and substitution are
-rejected (`;`, `&`, `|`, `$`, backticks, parentheses, braces, redirections,
-backslashes and newlines). The history-expansion token `!` is also rejected.
-Path-name glob metacharacters (`*`, `?`, `[`, `]`) are allowed: they are safe
-expansion operators and are not injection vectors. Multi-token payloads such
-as `echo hello` or `python script.py` are accepted; the command is **not**
-shell-quoted, so it runs as a normal argv command. Task names and comment
-markers passed to the scheduler are the only scheduler-facing strings escaped
-with `shlex.quote`.
+The raw command string is scanned character by character, and shell control
+operators and substitution are rejected (`;`, `&`, `|`, `$`, backticks,
+parentheses, braces, redirections, backslashes and newlines/CR). The
+history-expansion token `!` is also rejected. Path-name glob metacharacters
+(`*`, `?`, `[`, `]`) are allowed: they are pathname expansion operators and
+are not injection vectors. Because the scan runs on the raw string before
+`shlex.split`, quoted metacharacters such as `echo 'a;b'` are rejected too,
+even though the shell would treat them literally; supporting them would
+require tokenization-aware validation. Multi-token payloads such as
+`echo hello` or `python script.py` are accepted. The command is **not**
+shell-quoted, so the scheduler's shell interprets the command line (Linux cron
+runs it via `/bin/sh -c`; on Windows the command line is registered verbatim
+with `schtasks /tr`). Task names and comment markers passed to the scheduler
+are the only scheduler-facing strings escaped with `shlex.quote`.
 
 ---
 

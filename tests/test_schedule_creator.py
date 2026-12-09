@@ -380,7 +380,7 @@ def test_validate_command_accepts_glob_patterns():
     assert ScheduleCreator.validate_command("[0-9]*.txt") is True
 
 
-def test_validate_command_rejects_approved_metacharacters():
+def test_validate_command_rejects_remaining_metacharacters():
     r"""The rejected set (; & | $ ` ( ) { } < > \ ! newline) is still enforced."""
     for bad in [
         ";",

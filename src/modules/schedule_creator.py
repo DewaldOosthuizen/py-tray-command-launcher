@@ -327,6 +327,23 @@ class ScheduleCreator:
 
     @staticmethod
     def validate_command(command) -> bool:
+        """Return True if *command* is safe to schedule.
+
+        The payload must be a non-empty string without newlines or carriage
+        returns. Before tokenization it is scanned for the rejected characters:
+        semicolon, ampersand, pipe, dollar, backtick, parentheses, braces,
+        angle brackets, exclamation mark and backslash. A backslash is rejected
+        even though it could otherwise escape a quote. ``*``, ``?``, ``[`` and
+        ``]`` are pathname glob metacharacters and are allowed: the scheduler's
+        shell performs the expansion at execution time, so they are not
+        injection operators. The command must also tokenize successfully with
+        ``shlex.split(command, posix=True)`` and produce at least one token.
+
+        Validation is a conservative raw-character blacklist applied before
+        tokenization, so a quoted metacharacter (for example
+        ``echo 'a;b'``) is rejected even though the shell would treat it as a
+        literal; tokenization-aware parsing would be required to support that.
+        """
         if not isinstance(command, str) or not command.strip():
             return False
         if "\n" in command or "\r" in command:

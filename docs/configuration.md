@@ -186,11 +186,19 @@ The environment variable always takes precedence over the value in `settings.jso
 ## Safe scheduling
 
 Scheduled command payloads are validated by `ScheduleCreator.validate_command`
-before being handed to the scheduler. Shell control operators
-(`;`, `&`, `|`, `$`, backticks, `()`, `{}`, `<>`, `*`, `?`, `\`, `!`,
-and newlines/CR) are rejected. The command payload is **not** shell-quoted,
-so it runs as a normal argv command. Task names and comment markers are the
-only scheduler-facing strings escaped with `shlex.quote`.
+before being handed to the scheduler. The raw command string is scanned
+before tokenization; shell control operators and substitution are rejected
+(`;`, `&`, `|`, `$`, backticks, parentheses, braces, redirections,
+backslashes and newlines/CR), and the history-expansion token `!` is also
+rejected. Path-name glob metacharacters (`*`, `?`, `[`, `]`) are allowed:
+they are pathname expansion operators, not injection vectors. Because the
+scan runs on the raw string before `shlex.split`, quoted metacharacters such
+as `echo 'a;b'` are rejected too, even though the shell would treat them
+literally; supporting them would require tokenization-aware validation. The
+command payload is **not** shell-quoted, so the scheduler's shell interprets
+the command line (Linux cron runs it via `/bin/sh -c`; on Windows the command
+line is registered verbatim with `schtasks /tr`). Task names and comment
+markers are the only scheduler-facing strings escaped with `shlex.quote`.
 
 
 ### Windows (schtasks)
