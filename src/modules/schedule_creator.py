@@ -6,6 +6,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import unicodedata
 
 from PyQt6.QtWidgets import QDialog, QMessageBox
 
@@ -28,6 +29,21 @@ _WINDOWS_TASK_NAME_FORBIDDEN = set('<>:"/\\|?*')
 # one task, but that behavior could not be verified on this platform; such
 # legacy tasks must be deleted outside the app.
 _WINDOWS_TASK_NAME_DELETION_FORBIDDEN = _WINDOWS_TASK_NAME_FORBIDDEN - {'"', "/", ":"}
+
+
+def _valid_linux_cron_label(name: str) -> bool:
+    """Return True if *name* can be embedded in a crontab comment marker.
+
+    The label is only written into a comment and matched literally, so shell
+    metacharacters such as ';', '$' or '`' are allowed and do not need the
+    shell-command blacklist. Newlines, carriage returns and other Unicode
+    control characters (Cc category, including DEL and C1) are rejected
+    because they would corrupt the crontab structure and the marker
+    comparison.
+    """
+    if not isinstance(name, str) or not name.strip():
+        return False
+    return all(unicodedata.category(ch) != "Cc" for ch in name)
 
 
 class ScheduleCreator:
@@ -148,6 +164,20 @@ class ScheduleCreator:
     def _create_linux_cron(self, command_info, hour, minute, selected_days):
         """Create a Linux cron job in the current user's crontab (never uses pkexec/sudo)."""
         command = command_info["command"]
+        label = command_info["label"]
+
+        # Validate the label before it is embedded in the comment marker: a
+        # newline, CR or control character would split the marker into a stray
+        # crontab line that the deletion helper refuses to match, leaving the
+        # entry unremovable through the app.
+        if not _valid_linux_cron_label(label):
+            logger.error("Rejected invalid schedule label: %r", label)
+            QMessageBox.critical(
+                None,
+                "Error",
+                "Invalid schedule name: it must not contain control characters",
+            )
+            return False
 
         if not self.validate_command(command):
             QMessageBox.critical(
@@ -193,7 +223,7 @@ class ScheduleCreator:
             current_crontab = result.stdout if result.returncode == 0 else ""
             logger.debug("Current crontab read (%d lines)", current_crontab.count("\n"))
 
-            comment = f"# py-tray-command-launcher: {shlex.quote(command_info['label'])}"
+            comment = f"# py-tray-command-launcher: {shlex.quote(label)}"
             new_crontab = current_crontab.rstrip("\n") + "\n" + comment + "\n" + cron_entry + "\n"
 
             with tempfile.NamedTemporaryFile(mode="w", delete=False, suffix=".cron") as f:
@@ -407,12 +437,14 @@ class ScheduleCreator:
 
     @staticmethod
     def _task_name_allowed(name, forbidden: set) -> bool:
-        """Return True if *name* is non-blank, newline-free and unrestricted."""
+        """Return True if *name* is non-blank and free of forbidden characters.
+
+        Rejects newlines, carriage returns and any Unicode control character
+        (the Cc category, which covers C0 controls, DEL and C1 controls).
+        """
         if not isinstance(name, str) or not name.strip():
             return False
-        if "\n" in name or "\r" in name:
-            return False
-        if any(ord(ch) < 32 for ch in name):
+        if any(unicodedata.category(ch) == "Cc" for ch in name):
             return False
         return not any(ch in name for ch in forbidden)
 

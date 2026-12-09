@@ -245,11 +245,13 @@ require tokenization-aware validation. Multi-token payloads such as
 `echo hello` or `python script.py` are accepted. The command is **not**
 shell-quoted, so the scheduler's shell interprets the command line (Linux cron
 runs it via `/bin/sh -c`; on Windows the command line is registered verbatim
-with `schtasks /tr`). Task names and comment markers passed to the scheduler
-are the only scheduler-facing strings escaped with `shlex.quote`.
-Task names are validated separately with `validate_task_name`: `*` and `?` are
-safe glob characters in a command but are not valid in a Windows task name, so a
-label containing them cannot be scheduled as a Windows task. Deletion uses
+with `schtasks /tr`). On Linux the task label is embedded in a
+`shlex.quote`d comment marker, and a label containing control characters is
+rejected before the crontab is written. Windows task names are validated with
+`validate_task_name` and passed to `schtasks` as a single argv element, never
+shell-quoted: `*` and `?` are safe glob characters in a command but are not
+valid in a Windows task name, so a label containing them cannot be scheduled
+as a Windows task. Deletion uses
 `validate_task_name_for_deletion`, which allows `"`, `/` and `:` so tasks created
 before that check existed can still be removed; `*` and `?` remain rejected there.
 A task name containing globs may already exist: names were validated with

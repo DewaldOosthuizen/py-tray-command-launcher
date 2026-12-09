@@ -19,7 +19,7 @@ import sys as _sys
 
 _sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from modules.schedule_creator import QDialog, ScheduleCreator
+from modules.schedule_creator import QDialog, ScheduleCreator, _valid_linux_cron_label
 
 
 def test_human_cron_weekdays():
@@ -605,3 +605,41 @@ def test_create_schedule_accepts_glob_command():
     assert result is True
     # The glob-bearing command was written verbatim into the installed entry.
     assert mock_run.call_count == 3
+
+
+def test_create_linux_cron_rejects_label_with_control_characters():
+    """A label containing a newline, CR or control character would split the
+    crontab comment marker into a stray line that deletion cannot match, so
+    it must be rejected before any crontab write."""
+    svc = MagicMock()
+    creator = ScheduleCreator(svc)
+    for label in ["Bad\nLabel", "Bad\rLabel", "Bad\x7fLabel", "Bad\x80Label"]:
+        cmd_info = {"label": label, "command": "echo hi"}
+        with (
+            patch("modules.schedule_creator.sys.platform", "linux"),
+            patch("modules.schedule_creator.subprocess.run") as mock_run,
+            patch("modules.schedule_creator.QMessageBox"),
+        ):
+            result = creator.create_schedule(cmd_info, 9, 0, ["Monday"])
+        assert result is False, f"expected rejection for label {label!r}"
+        mock_run.assert_not_called()
+
+
+def test_validate_task_name_rejects_del_and_c1_control_characters():
+    """DEL (U+007F) and C1 controls (U+0080-U+009F) are Unicode control
+    characters and must be rejected like the other Cc controls."""
+    for bad in ["PyTrayLauncher_a\x7fb", "PyTrayLauncher_a\x80b", "PyTrayLauncher_a\x9fb"]:
+        assert ScheduleCreator.validate_task_name(bad) is False, f"expected reject {bad!r}"
+        assert ScheduleCreator.validate_task_name_for_deletion(bad) is False, (
+            f"expected reject {bad!r}"
+        )
+
+
+def test_valid_linux_cron_label_rejects_del_and_c1_control_characters():
+    """Cron labels reject DEL/C1 as well, matching the task-name rule."""
+    assert _valid_linux_cron_label("Backup\x7f nightly") is False
+    assert _valid_linux_cron_label("Backup\x80 nightly") is False
+    assert _valid_linux_cron_label("Backup\x9fnightly") is False
+    # Shell metacharacters remain allowed: they are literal in a comment.
+    assert _valid_linux_cron_label("Backup; nightly") is True
+    assert _valid_linux_cron_label("Backup\nnightly") is False
