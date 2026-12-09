@@ -462,6 +462,31 @@ def test_validate_task_name_accepts_normal_names():
     assert ScheduleCreator.validate_task_name("PyTrayLauncher_a+b") is True
 
 
+def test_validate_task_name_for_deletion_allows_legacy_characters():
+    """Deletion must stay possible for tasks created before the task-name check
+    rejected '"', '/' and ':'."""
+    assert ScheduleCreator.validate_task_name_for_deletion('PyTrayLauncher_a"b') is True
+    assert ScheduleCreator.validate_task_name_for_deletion("PyTrayLauncher_a/b") is True
+    assert ScheduleCreator.validate_task_name_for_deletion("PyTrayLauncher_a:b") is True
+
+    # Characters still rejected in task names (and therefore on deletion)
+    for bad in [
+        "PyTrayLauncher_Backup_*",
+        "PyTrayLauncher_Backup_?.log",
+        "PyTrayLauncher_C:\\logs\\out",
+        "PyTrayLauncher_a|b",
+        "PyTrayLauncher_a<b",
+        "PyTrayLauncher_a>b",
+        "PyTrayLauncher_a\\nb",
+        "PyTrayLauncher_a\x00b",
+        "",
+        "   ",
+    ]:
+        assert ScheduleCreator.validate_task_name_for_deletion(bad) is False, (
+            f"expected reject {bad!r}"
+        )
+
+
 def test_glob_allowed_in_command_but_not_task_name():
     """Issue #196: globs are safe in a command but still invalid in a task name."""
     assert ScheduleCreator.validate_command("PyTrayLauncher_Backup_*") is True

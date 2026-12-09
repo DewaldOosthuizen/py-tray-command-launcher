@@ -260,6 +260,24 @@ def test_delete_windows_task_rejects_glob_task_name():
     mock_run.assert_not_called()
 
 
+def test_delete_windows_task_accepts_legacy_name_characters():
+    """Tasks created before the task-name check may contain '"', '/' or ':' and
+    must still be deletable."""
+    from modules.schedule_viewer import ScheduleViewer
+
+    svc = MagicMock()
+    viewer = ScheduleViewer(svc)
+    ok_result = MagicMock(returncode=0, stdout="", stderr="")
+
+    for name in ['PyTrayLauncher_a"b', "PyTrayLauncher_a/b", "PyTrayLauncher_a:b"]:
+        schedule = {"name": name, "type": "windows_task"}
+        with patch("modules.schedule_viewer.subprocess.run", return_value=ok_result) as mock_run:
+            viewer._delete_windows_task(schedule)
+
+        args = mock_run.call_args.args[0]
+        assert args[args.index("/tn") + 1] == name
+
+
 def test_delete_windows_task_accepts_valid_task_name():
     from modules.schedule_viewer import ScheduleViewer
 

@@ -16,6 +16,14 @@ logger = logging.getLogger(__name__)
 # glob characters in a shell command but invalid in a task name.
 _WINDOWS_TASK_NAME_FORBIDDEN = set('<>:"/\\|?*')
 
+# The same rules for deleting a task, minus the characters that the task-name
+# check only started rejecting with the glob fix (", /, :). Tasks created
+# before that fix may contain them and must stay deletable; deletion passes
+# the name to schtasks as a single argv element, so schtasks decides whether
+# it exists. '*' and '?' stay rejected because they were never accepted in
+# task names and schtasks may expand them, risking more than one deletion.
+_WINDOWS_TASK_NAME_DELETION_FORBIDDEN = _WINDOWS_TASK_NAME_FORBIDDEN - {'"', "/", ":"}
+
 
 class ScheduleCreator:
     """Handles the creation of scheduled tasks/cron jobs for commands."""
@@ -384,6 +392,17 @@ class ScheduleCreator:
         return True
 
     @staticmethod
+    def _task_name_allowed(name, forbidden: set) -> bool:
+        """Return True if *name* is non-blank, newline-free and unrestricted."""
+        if not isinstance(name, str) or not name.strip():
+            return False
+        if "\n" in name or "\r" in name:
+            return False
+        if any(ord(ch) < 32 for ch in name):
+            return False
+        return not any(ch in name for ch in forbidden)
+
+    @staticmethod
     def validate_task_name(name) -> bool:
         """Return True if *name* is acceptable as a Windows scheduled-task name.
 
@@ -398,13 +417,30 @@ class ScheduleCreator:
         Returns:
             True when *name* can be passed to ``schtasks /tn``.
         """
-        if not isinstance(name, str) or not name.strip():
-            return False
-        if "\n" in name or "\r" in name:
-            return False
-        if any(ord(ch) < 32 for ch in name):
-            return False
-        return not any(ch in name for ch in _WINDOWS_TASK_NAME_FORBIDDEN)
+        return ScheduleCreator._task_name_allowed(name, _WINDOWS_TASK_NAME_FORBIDDEN)
+
+    @staticmethod
+    def validate_task_name_for_deletion(name) -> bool:
+        """Return True if *name* may be passed to ``schtasks /delete /tn``.
+
+        Creation is stricter because a rejected name would leave the user with
+        a task schtasks cannot manage. Deletion only hands a name that was
+        already stored to schtasks, which decides whether it exists; the name
+        travels as a single argv element, so shell metacharacters are not
+        reinterpreted. ``"``, ``/`` and ``:`` are deliberately allowed here
+        because tasks created before :meth:`validate_task_name` existed may
+        contain them, and rejecting them on this path would make those tasks
+        undeletable. ``*`` and ``?`` stay rejected: they were never accepted
+        in task names, and schtasks may expand them, risking more than one
+        deletion.
+
+        Args:
+            name: The stored task name, typically ``PyTrayLauncher_<label>``.
+
+        Returns:
+            True when *name* can be passed to ``schtasks /delete /tn``.
+        """
+        return ScheduleCreator._task_name_allowed(name, _WINDOWS_TASK_NAME_DELETION_FORBIDDEN)
 
     @staticmethod
     def _human_cron(minute: int, hour: int, days: list) -> str:

@@ -243,7 +243,10 @@ Limitations:
 - Backslashes are rejected in POSIX commands (they are POSIX escape characters)
   but accepted in Windows command lines, where they separate path components.
 - Task names are validated separately by `ScheduleCreator.validate_task_name`
-  and reject the Windows reserved characters, including `*` and `?`.
+  and reject the Windows reserved characters, including `*` and `?`. The
+  deletion path uses `ScheduleCreator.validate_task_name_for_deletion`, which
+  additionally allows `"`, `/` and `:` so tasks created before that check
+  existed can still be removed; `*` and `?` remain rejected there.
 - `{promptInput}` is not expanded for scheduled entries; the command runs verbatim.
 - Only weekly schedules are supported.
 - Creating tasks may require appropriate privileges depending on system policy.

@@ -249,7 +249,9 @@ with `schtasks /tr`). Task names and comment markers passed to the scheduler
 are the only scheduler-facing strings escaped with `shlex.quote`.
 Task names are validated separately with `validate_task_name`: `*` and `?` are
 safe glob characters in a command but are not valid in a Windows task name, so a
-label containing them cannot be scheduled as a Windows task.
+label containing them cannot be scheduled as a Windows task. Deletion uses
+`validate_task_name_for_deletion`, which allows `"`, `/` and `:` so tasks created
+before that check existed can still be removed; `*` and `?` remain rejected there.
 
 ---
 

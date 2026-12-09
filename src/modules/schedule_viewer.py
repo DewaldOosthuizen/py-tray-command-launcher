@@ -366,7 +366,7 @@ class ScheduleViewer:
         task_name = schedule.get("name")
         from modules.schedule_creator import ScheduleCreator
 
-        if not task_name or not ScheduleCreator.validate_task_name(str(task_name)):
+        if not task_name or not ScheduleCreator.validate_task_name_for_deletion(str(task_name)):
             raise ValueError("Invalid task name")
         subprocess.run(
             ["schtasks", "/delete", "/tn", task_name, "/f"],
