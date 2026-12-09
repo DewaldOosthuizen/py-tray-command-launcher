@@ -230,16 +230,27 @@ Schedule any command to run automatically at a specific time on selected days of
 
 Open **View Schedules** to see a list of all scheduled commands. Remove a schedule from this dialog to delete the corresponding cron entry.
 
+On Linux, deletion matches the schedule's stored `cron_line` against the
+crontab line that follows its `# py-tray-command-launcher: <label>` comment
+marker. Both must match exactly: a manual edit to the crontab, a blank line
+between the marker and the cron line, or a stale entry means nothing was
+removed and the dialog reports "Scheduled entry not found in crontab;
+nothing was deleted". The crontab is not rewritten in that case. On Windows
+the task is removed with `schtasks /delete` after its task name passes
+`validate_task_name_for_deletion`.
+
 ### Safe scheduling
 
 Scheduled command payloads are validated before being handed to the scheduler.
 The raw command string is scanned character by character, and shell control
 operators and substitution are rejected (`;`, `&`, `|`, `$`, backticks,
-parentheses, braces, redirections, backslashes and newlines/CR). The
-history-expansion token `!` is also rejected. Path-name glob metacharacters
-(`*`, `?`, `[`, `]`) are allowed: they are pathname expansion operators and
-are not injection vectors. Because the scan runs on the raw string before
-`shlex.split`, quoted metacharacters such as `echo 'a;b'` are rejected too,
+parentheses, braces, redirections and newlines/CR). Backslashes are rejected
+on POSIX because they are shell escape characters, but accepted on Windows
+where they separate path components. The history-expansion token `!` is also
+rejected. Path-name glob metacharacters (`*`, `?`, `[`, `]`) are allowed:
+they are pathname expansion operators and are not injection vectors. Because
+the scan runs on the raw string before `shlex.split`, quoted metacharacters
+such as `echo 'a;b'` are rejected too,
 even though the shell would treat them literally; supporting them would
 require tokenization-aware validation. Multi-token payloads such as
 `echo hello` or `python script.py` are accepted. The command is **not**
