@@ -196,7 +196,7 @@ scan runs on the raw string before `shlex.split`, quoted metacharacters such
 as `echo 'a;b'` are rejected too, even though the shell would treat them
 literally; supporting them would require tokenization-aware validation. The
 command payload is **not** shell-quoted, so the scheduler's shell interprets
-the command line (Linux cron runs it via `/bin/sh -c`; on Windows the command
+the command line (Linux cron runs it via `/bin/sh -c`; on Windows the
 command line is registered verbatim with `schtasks /tr`). On Linux the task
 label is embedded in a `shlex.quote`d comment marker and control characters
 are rejected before the crontab is written; Windows task names are validated

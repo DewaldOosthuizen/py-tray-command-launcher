@@ -380,8 +380,9 @@ class ScheduleViewer:
     def _delete_linux_cron_job(self, schedule):
         """Delete a Linux cron job from the current user's crontab (never uses pkexec).
 
-        Raises ValueError if the label or cron line is invalid, or if the
-        marker+cron_line pair is not present (the crontab is left untouched).
+        Raises ValueError if the label or cron line is invalid, if the
+        crontab cannot be read, or if the marker+cron_line pair is not
+        present (the crontab is left untouched).
         """
         label = schedule.get("name")
         if not label or not _valid_linux_cron_label(label):
@@ -394,6 +395,12 @@ class ScheduleViewer:
             raise ValueError("Invalid cron line")
 
         result = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+        if result.returncode > 1:
+            raise ValueError(
+                f"Failed to read crontab: {result.stderr.strip() or 'crontab -l failed'}"
+            )
+        # exit code 1 means "no crontab for user"; treat it as an empty
+        # crontab so the entry is reported as not found.
         current_crontab = result.stdout if result.returncode == 0 else ""
 
         comment_marker = f"# py-tray-command-launcher: {shlex.quote(str(label))}"

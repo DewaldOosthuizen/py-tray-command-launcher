@@ -287,6 +287,60 @@ def test_delete_linux_cron_job_raises_when_entry_not_found(canned_crontab, targe
     assert "written" not in captured
 
 
+@pytest.mark.parametrize(
+    "cron_line,read_result",
+    [
+        pytest.param("", None, id="empty-cron-line"),
+        pytest.param(
+            "30 9 * * 1 /bin/true",
+            MagicMock(returncode=1, stdout="", stderr="no crontab for user"),
+            id="no-crontab",
+        ),
+        pytest.param(
+            "30 9 * * 1 /bin/true",
+            MagicMock(returncode=2, stdout="", stderr="crontab: permission denied"),
+            id="read-error",
+        ),
+    ],
+)
+def test_delete_linux_cron_job_fails_without_rewriting_crontab(cron_line, read_result):
+    """A missing/empty stored cron line, a crontab that does not exist (rc 1),
+    or a crontab read error (rc > 1) must all fail without installing a
+    rewritten crontab and without reporting a successful deletion."""
+    from modules.schedule_viewer import ScheduleViewer
+
+    svc = MagicMock()
+    viewer = ScheduleViewer(svc)
+    schedule = {
+        "name": "MyLabel",
+        "command": "/bin/true",
+        "schedule": "09:30",
+        "cron_line": cron_line,
+    }
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[:2] != ["crontab", "-l"]:
+            # Any install attempt means the crontab was rewritten despite the
+            # failed read or missing entry.
+            raise AssertionError(f"unexpected install attempt: {cmd!r}")
+        return read_result
+
+    with patch("modules.schedule_viewer.subprocess.run", side_effect=fake_run):
+        with pytest.raises(ValueError) as exc_info:
+            viewer._delete_linux_cron_job(schedule)
+
+    assert calls == ([["crontab", "-l"]] if cron_line else [])
+    if read_result is not None and read_result.returncode > 1:
+        assert "Failed to read crontab" in str(exc_info.value)
+    elif not cron_line:
+        assert "Invalid cron line" in str(exc_info.value)
+    else:
+        assert "not found" in str(exc_info.value)
+
+
 def test_delete_linux_cron_job_accepts_metacharacter_name():
     """A label containing shell metacharacters is safe: it is written into a
     comment marker and matched literally, so deletion must still work. The
