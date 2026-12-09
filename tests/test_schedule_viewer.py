@@ -298,6 +298,11 @@ def test_delete_linux_cron_job_raises_when_entry_not_found(canned_crontab, targe
         ),
         pytest.param(
             "30 9 * * 1 /bin/true",
+            MagicMock(returncode=0, stdout="", stderr=""),
+            id="empty-crontab",
+        ),
+        pytest.param(
+            "30 9 * * 1 /bin/true",
             MagicMock(returncode=2, stdout="", stderr="crontab: permission denied"),
             id="read-error",
         ),

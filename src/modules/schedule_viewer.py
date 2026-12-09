@@ -26,6 +26,8 @@ from modules.schedule_creator import ScheduleCreator, _valid_linux_cron_label
 
 logger = logging.getLogger(__name__)
 
+_ENTRY_NOT_FOUND_MESSAGE = "Scheduled entry not found in crontab; nothing was deleted"
+
 
 class ScheduleViewer:
     """Handles viewing, editing, and deleting scheduled tasks/cron jobs."""
@@ -381,8 +383,9 @@ class ScheduleViewer:
         """Delete a Linux cron job from the current user's crontab (never uses pkexec).
 
         Raises ValueError if the label or cron line is invalid, if the
-        crontab cannot be read, or if the marker+cron_line pair is not
-        present (the crontab is left untouched).
+        crontab cannot be read (any exit code other than 0 or 1), or if the
+        marker+cron_line pair is not present (exit code 1, meaning no crontab,
+        counts as not found). The crontab is left untouched on every failure.
         """
         label = schedule.get("name")
         if not label or not _valid_linux_cron_label(label):
@@ -395,13 +398,19 @@ class ScheduleViewer:
             raise ValueError("Invalid cron line")
 
         result = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
-        if result.returncode > 1:
+        if result.returncode != 0:
+            if result.returncode == 1:
+                # `crontab -l` exits 1 when the user has no crontab. The stored
+                # entry cannot be present, so fail without rewriting anything
+                # instead of treating a non-zero exit as empty output.
+                raise ValueError(_ENTRY_NOT_FOUND_MESSAGE)
+            # Any other non-zero exit (permission, cron service, ...) is a read
+            # failure, not an empty crontab — same contract as _create_linux_cron.
             raise ValueError(
                 f"Failed to read crontab: {result.stderr.strip() or 'crontab -l failed'}"
             )
-        # exit code 1 means "no crontab for user"; treat it as an empty
-        # crontab so the entry is reported as not found.
-        current_crontab = result.stdout if result.returncode == 0 else ""
+
+        current_crontab = result.stdout
 
         comment_marker = f"# py-tray-command-launcher: {shlex.quote(str(label))}"
 
@@ -460,7 +469,7 @@ class ScheduleViewer:
             # Nothing matched the marker+cron_line pair. Rewriting the crontab
             # unchanged would report success while leaving the entry in place,
             # so fail instead of letting the caller claim a successful delete.
-            raise ValueError("Scheduled entry not found in crontab; nothing was deleted")
+            raise ValueError(_ENTRY_NOT_FOUND_MESSAGE)
 
         new_crontab = "\n".join(new_lines)
 
