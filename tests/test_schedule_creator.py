@@ -19,7 +19,7 @@ import sys as _sys
 
 _sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from modules.schedule_creator import QDialog, ScheduleCreator
+from modules.schedule_creator import QDialog, ScheduleCreator, _valid_linux_cron_label
 
 
 def test_human_cron_weekdays():
@@ -365,3 +365,281 @@ def test_create_schedule_rejects_injection():
         result = creator.create_schedule(cmd_info, 9, 0, ["Monday"])
     assert result is False
     mock_linux.assert_not_called()
+
+
+# === NEW TESTS FOR ISSUE #196 — glob metacharacters in scheduled commands ===
+
+
+def test_validate_command_accepts_glob_patterns():
+    """Path-name glob metacharacters (*, ?, []) are safe expansion operators and are allowed."""
+    assert ScheduleCreator.validate_command("ls /tmp/*.log") is True
+    assert ScheduleCreator.validate_command("grep -l pattern /var/log/?.txt") is True
+    assert ScheduleCreator.validate_command('find /data -name "[0-9]*.txt"') is True
+    assert ScheduleCreator.validate_command("*.log") is True
+    assert ScheduleCreator.validate_command("?.txt") is True
+    assert ScheduleCreator.validate_command("[0-9]*.txt") is True
+
+
+def test_validate_command_rejects_remaining_metacharacters():
+    r"""The rejected set (; & | $ ` ( ) { } < > \ ! newline) is still enforced,
+    including when the metacharacter appears inside quotes."""
+    for bad in [
+        ";",
+        "&",
+        "|",
+        "$",
+        "`",
+        "(",
+        ")",
+        "{",
+        "}",
+        "<",
+        ">",
+        "\\",
+        "\n",
+        "!",
+        ";$",
+        "&|",
+        "$()",
+        "`id`",
+        "echo hello > file",
+        "cat < input",
+        "echo {a,b}",
+        "echo (test)",
+        "a && b",
+        "a || b",
+        "rm -rf /;",
+        "echo 'a;b'",
+        'echo "a;b"',
+        "echo 'a|b'",
+        "echo $(id)",
+    ]:
+        assert ScheduleCreator.validate_command(bad) is False, f"expected reject {bad!r}"
+
+
+def test_validate_command_rejects_backslash_on_posix():
+    """Backslash stays rejected for POSIX commands (shell escape character)."""
+    assert ScheduleCreator.validate_command("C:\\logs\\*.log") is False
+    assert ScheduleCreator.validate_command("echo \\n") is False
+
+
+def test_validate_command_allows_backslash_for_windows_paths():
+    """Windows command lines use backslash as a path separator, not an escape."""
+    assert ScheduleCreator.validate_command("C:\\logs\\*.log", allow_backslash=True) is True
+    assert (
+        ScheduleCreator.validate_command("python C:\\scripts\\run.py", allow_backslash=True) is True
+    )
+    # An argument ending in a separator must tokenize as well, not just be scanned.
+    assert ScheduleCreator.validate_command("cmd /c dir C:\\", allow_backslash=True) is True
+    assert ScheduleCreator.validate_command('cmd /c "C:\\dir\\"', allow_backslash=True) is True
+    # Rejected operators stay rejected even when the argument ends in a separator.
+    assert (
+        ScheduleCreator.validate_command("cmd /c dir C:\\ & echo pwned", allow_backslash=True)
+        is False
+    )
+    # The other operators remain rejected even with backslashes allowed.
+    assert ScheduleCreator.validate_command("echo hi > out.txt", allow_backslash=True) is False
+    assert ScheduleCreator.validate_command("echo a; rm -rf /", allow_backslash=True) is False
+
+
+def test_validate_task_name_rejects_windows_reserved_characters():
+    """Task names reject the Windows reserved characters, including globs."""
+    for bad in [
+        "PyTrayLauncher_Backup_*",
+        "PyTrayLauncher_Backup_?.log",
+        "PyTrayLauncher_C:\\logs\\out",
+        "PyTrayLauncher_a|b",
+        'PyTrayLauncher_a"b',
+        "PyTrayLauncher_a<b",
+        "PyTrayLauncher_a>b",
+        "PyTrayLauncher_a:b",
+        "PyTrayLauncher_a/b",
+        "PyTrayLauncher_a\nb",
+        "PyTrayLauncher_a\x00b",
+        "",
+        "   ",
+    ]:
+        assert ScheduleCreator.validate_task_name(bad) is False, f"expected reject {bad!r}"
+
+
+def test_validate_task_name_accepts_normal_names():
+    """Ordinary labels remain valid Windows task names."""
+    assert ScheduleCreator.validate_task_name("PyTrayLauncher_Backup") is True
+    assert ScheduleCreator.validate_task_name("PyTrayLauncher_Backup_Daily") is True
+    assert ScheduleCreator.validate_task_name("PyTrayLauncher_Run (1)") is True
+    assert ScheduleCreator.validate_task_name("PyTrayLauncher_a+b") is True
+
+
+def test_validate_task_name_for_deletion_allows_legacy_characters():
+    """Deletion must stay possible for tasks created before the task-name check
+    rejected '"', '/' and ':'. Globs were accepted between 46fb51d and 535a8af
+    (names were validated with validate_command), so glob-named tasks can exist
+    from that window or in hand-edited commands.json; they stay rejected on
+    deletion because schtasks might expand them, and must be deleted outside
+    the app."""
+    assert ScheduleCreator.validate_task_name_for_deletion('PyTrayLauncher_a"b') is True
+    assert ScheduleCreator.validate_task_name_for_deletion("PyTrayLauncher_a/b") is True
+    assert ScheduleCreator.validate_task_name_for_deletion("PyTrayLauncher_a:b") is True
+
+    # Characters still rejected in task names (and therefore on deletion)
+    for bad in [
+        "PyTrayLauncher_Backup_*",
+        "PyTrayLauncher_Backup_?.log",
+        "PyTrayLauncher_C:\\logs\\out",
+        "PyTrayLauncher_a|b",
+        "PyTrayLauncher_a<b",
+        "PyTrayLauncher_a>b",
+        "PyTrayLauncher_a\\nb",
+        "PyTrayLauncher_a\x00b",
+        "",
+        "   ",
+    ]:
+        assert ScheduleCreator.validate_task_name_for_deletion(bad) is False, (
+            f"expected reject {bad!r}"
+        )
+
+
+def test_glob_allowed_in_command_but_not_task_name():
+    """Issue #196: globs are safe in a command but still invalid in a task name."""
+    assert ScheduleCreator.validate_command("PyTrayLauncher_Backup_*") is True
+    assert ScheduleCreator.validate_task_name("PyTrayLauncher_Backup_*") is False
+
+
+def test_create_schedule_rejects_glob_in_windows_task_name():
+    """A label with a glob character must not reach schtasks /tn on Windows."""
+    svc = MagicMock()
+    creator = ScheduleCreator(svc)
+    cmd_info = {"label": "Backup *", "command": "echo hi"}
+
+    with (
+        patch("modules.schedule_creator.sys.platform", "win32"),
+        patch("modules.schedule_creator.subprocess.run") as mock_run,
+        patch("modules.schedule_creator.QMessageBox"),
+    ):
+        result = creator.create_schedule(cmd_info, 9, 0, ["Monday"])
+
+    assert result is False
+    mock_run.assert_not_called()
+
+
+def test_create_windows_task_accepts_backslash_paths():
+    """Windows command lines may use backslashes for absolute paths."""
+    svc = MagicMock()
+    creator = ScheduleCreator(svc)
+    cmd_info = {"label": "Backup", "command": "C:\\tools\\backup.cmd"}
+    ok_result = MagicMock(returncode=0, stdout="", stderr="")
+
+    with (
+        patch("modules.schedule_creator.sys.platform", "win32"),
+        patch("modules.schedule_creator.subprocess.run", return_value=ok_result) as mock_run,
+        patch("modules.schedule_creator.QMessageBox"),
+    ):
+        result = creator.create_schedule(cmd_info, 9, 0, ["Monday"])
+
+    assert result is True
+    args = mock_run.call_args.args[0]
+    assert args[args.index("/tn") + 1] == "PyTrayLauncher_Backup"
+    assert args[args.index("/tr") + 1] == "C:\\tools\\backup.cmd"
+
+
+def test_create_windows_task_accepts_backslash_path_ending_in_separator():
+    """A Windows command line ending in a separator must reach schtasks unchanged.
+
+    Regression for the POSIX shlex tokenization: a trailing backslash used to
+    raise ValueError before the command could be validated.
+    """
+    svc = MagicMock()
+    creator = ScheduleCreator(svc)
+    command = "cmd /c dir C:\\"
+    cmd_info = {"label": "ListDrive", "command": command}
+    ok_result = MagicMock(returncode=0, stdout="", stderr="")
+
+    with (
+        patch("modules.schedule_creator.sys.platform", "win32"),
+        patch("modules.schedule_creator.subprocess.run", return_value=ok_result) as mock_run,
+        patch("modules.schedule_creator.QMessageBox"),
+    ):
+        result = creator.create_schedule(cmd_info, 9, 0, ["Monday"])
+
+    assert result is True
+    args = mock_run.call_args.args[0]
+    assert args[args.index("/tr") + 1] == command
+
+
+def test_create_schedule_accepts_glob_command():
+    """create_schedule with a glob-bearing command passes validation, installs the cron
+    entry, and returns True."""
+    svc = MagicMock()
+    creator = ScheduleCreator(svc)
+    cmd_info = {"label": "LogWatch", "command": "grep -c . /var/log/*.log"}
+    expected_entry = "30 9 * * 1 grep -c . /var/log/*.log"
+
+    list_result = MagicMock(returncode=0, stdout="", stderr="")
+    install_result = MagicMock(returncode=0, stdout="", stderr="")
+    verify_result = MagicMock(returncode=0, stdout=f"{expected_entry}\n", stderr="")
+
+    reads = {"n": 0}
+
+    def fake_run(cmd, **kwargs):
+        assert cmd[0] == "crontab"
+        if cmd[1] == "-l":
+            reads["n"] += 1
+            # First invocation reads the current crontab, the second verifies
+            # the freshly installed one.
+            return list_result if reads["n"] == 1 else verify_result
+        # Install call: inspect the generated crontab while the temporary file
+        # still exists (the implementation unlinks it once verified).
+        # The entry always starts on a new line, even for an empty crontab.
+        with open(cmd[1], encoding="utf-8") as fh:
+            installed = fh.read()
+        assert installed == f"\n# py-tray-command-launcher: LogWatch\n{expected_entry}\n"
+        return install_result
+
+    with (
+        patch("modules.schedule_creator.sys.platform", "linux"),
+        patch("modules.schedule_creator.subprocess.run", side_effect=fake_run) as mock_run,
+        patch("modules.schedule_creator.QMessageBox"),
+    ):
+        result = creator.create_schedule(cmd_info, hour=9, minute=30, selected_days=["Monday"])
+
+    assert result is True
+    # The glob-bearing command was written verbatim into the installed entry.
+    assert mock_run.call_count == 3
+
+
+def test_create_linux_cron_rejects_label_with_control_characters():
+    """A label containing a newline, CR or control character would split the
+    crontab comment marker into a stray line that deletion cannot match, so
+    it must be rejected before any crontab write."""
+    svc = MagicMock()
+    creator = ScheduleCreator(svc)
+    for label in ["Bad\nLabel", "Bad\rLabel", "Bad\x7fLabel", "Bad\x80Label"]:
+        cmd_info = {"label": label, "command": "echo hi"}
+        with (
+            patch("modules.schedule_creator.sys.platform", "linux"),
+            patch("modules.schedule_creator.subprocess.run") as mock_run,
+            patch("modules.schedule_creator.QMessageBox"),
+        ):
+            result = creator.create_schedule(cmd_info, 9, 0, ["Monday"])
+        assert result is False, f"expected rejection for label {label!r}"
+        mock_run.assert_not_called()
+
+
+def test_validate_task_name_rejects_del_and_c1_control_characters():
+    """DEL (U+007F) and C1 controls (U+0080-U+009F) are Unicode control
+    characters and must be rejected like the other Cc controls."""
+    for bad in ["PyTrayLauncher_a\x7fb", "PyTrayLauncher_a\x80b", "PyTrayLauncher_a\x9fb"]:
+        assert ScheduleCreator.validate_task_name(bad) is False, f"expected reject {bad!r}"
+        assert ScheduleCreator.validate_task_name_for_deletion(bad) is False, (
+            f"expected reject {bad!r}"
+        )
+
+
+def test_valid_linux_cron_label_rejects_del_and_c1_control_characters():
+    """Cron labels reject DEL/C1 as well, matching the task-name rule."""
+    assert _valid_linux_cron_label("Backup\x7f nightly") is False
+    assert _valid_linux_cron_label("Backup\x80 nightly") is False
+    assert _valid_linux_cron_label("Backup\x9fnightly") is False
+    # Shell metacharacters remain allowed: they are literal in a comment.
+    assert _valid_linux_cron_label("Backup; nightly") is True
+    assert _valid_linux_cron_label("Backup\nnightly") is False

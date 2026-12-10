@@ -4,6 +4,8 @@
 import sys
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 _pyqt6 = MagicMock()
 sys.modules.setdefault("PyQt6", _pyqt6)
 sys.modules.setdefault("PyQt6.QtWidgets", _pyqt6.QtWidgets)
@@ -210,23 +212,106 @@ def test_delete_linux_cron_job_preserves_new_entry_same_name():
 
 
 def test_delete_linux_cron_job_rejects_malformed_name():
+    """A name containing a newline would corrupt the crontab comment marker,
+    so it must be rejected before any crontab read or write."""
     from modules.schedule_viewer import ScheduleViewer
 
     svc = MagicMock()
     viewer = ScheduleViewer(svc)
     schedule = {
-        "name": "bad;name",
+        "name": "bad\nname",
         "command": "/bin/true",
         "schedule": "09:30",
         "cron_line": "30 9 * * 1 /bin/true",
     }
-    import pytest
 
-    with pytest.raises(ValueError):
-        viewer._delete_linux_cron_job(schedule)
+    with patch("modules.schedule_viewer.subprocess.run") as mock_run:
+        with pytest.raises(ValueError):
+            viewer._delete_linux_cron_job(schedule)
+        mock_run.assert_not_called()
 
 
-def test_delete_linux_cron_job_rejects_malformed_cron_line():
+@pytest.mark.parametrize(
+    "canned_crontab,target_cron_line",
+    [
+        # Stored cron line does not match the line under the marker.
+        (
+            "# py-tray-command-launcher: MyLabel\n30 9 * * 1 /bin/old_command\n0 7 * * 1 /bin/keep\n",
+            "30 9 * * 1 /bin/different",
+        ),
+        # A blank line separates the marker from its cron line.
+        (
+            "# py-tray-command-launcher: MyLabel\n\n30 9 * * 1 /bin/old_command\n0 7 * * 1 /bin/keep\n",
+            "30 9 * * 1 /bin/old_command",
+        ),
+    ],
+)
+def test_delete_linux_cron_job_raises_when_entry_not_found(canned_crontab, target_cron_line):
+    """When the stored cron line does not pair with the marker (stale entry,
+    race, manual edit), the crontab must not be rewritten and the caller must
+    get a failure instead of a false 'deleted successfully'."""
+    from modules.schedule_viewer import ScheduleViewer
+
+    svc = MagicMock()
+    viewer = ScheduleViewer(svc)
+    schedule = {
+        "name": "MyLabel",
+        "command": "/bin/old_command",
+        "schedule": "09:30",
+        "cron_line": target_cron_line,
+    }
+
+    calls = []
+    captured = {}
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        result = MagicMock()
+        if cmd[:2] == ["crontab", "-l"]:
+            result.returncode = 0
+            result.stdout = canned_crontab
+            result.stderr = ""
+        else:
+            with open(cmd[1]) as f:
+                captured["written"] = f.read()
+            result.returncode = 0
+            result.stderr = ""
+        return result
+
+    with patch("modules.schedule_viewer.subprocess.run", side_effect=fake_run):
+        with pytest.raises(ValueError, match="not found"):
+            viewer._delete_linux_cron_job(schedule)
+
+    # Only the read happened; no install (write) was attempted.
+    assert calls == [["crontab", "-l"]]
+    assert "written" not in captured
+
+
+@pytest.mark.parametrize(
+    "cron_line,read_result",
+    [
+        pytest.param("", None, id="empty-cron-line"),
+        pytest.param(
+            "30 9 * * 1 /bin/true",
+            MagicMock(returncode=1, stdout="", stderr="no crontab for user"),
+            id="no-crontab",
+        ),
+        pytest.param(
+            "30 9 * * 1 /bin/true",
+            MagicMock(returncode=0, stdout="", stderr=""),
+            id="empty-crontab",
+        ),
+        pytest.param(
+            "30 9 * * 1 /bin/true",
+            MagicMock(returncode=2, stdout="", stderr="crontab: permission denied"),
+            id="read-error",
+        ),
+    ],
+)
+def test_delete_linux_cron_job_fails_without_rewriting_crontab(cron_line, read_result):
+    """A missing/empty stored cron line, a crontab that does not exist (rc 1),
+    or a crontab read error (rc > 1) must all fail without installing a
+    rewritten crontab and without reporting a successful deletion."""
     from modules.schedule_viewer import ScheduleViewer
 
     svc = MagicMock()
@@ -235,9 +320,259 @@ def test_delete_linux_cron_job_rejects_malformed_cron_line():
         "name": "MyLabel",
         "command": "/bin/true",
         "schedule": "09:30",
-        "cron_line": "30 9 * * 1 /bin/true; rm -rf /",
+        "cron_line": cron_line,
     }
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[:2] != ["crontab", "-l"]:
+            # Any install attempt means the crontab was rewritten despite the
+            # failed read or missing entry.
+            raise AssertionError(f"unexpected install attempt: {cmd!r}")
+        return read_result
+
+    with patch("modules.schedule_viewer.subprocess.run", side_effect=fake_run):
+        with pytest.raises(ValueError) as exc_info:
+            viewer._delete_linux_cron_job(schedule)
+
+    assert calls == ([["crontab", "-l"]] if cron_line else [])
+    if read_result is not None and read_result.returncode > 1:
+        assert "Failed to read crontab" in str(exc_info.value)
+    elif not cron_line:
+        assert "Invalid cron line" in str(exc_info.value)
+    else:
+        assert "not found" in str(exc_info.value)
+
+
+def test_delete_linux_cron_job_accepts_metacharacter_name():
+    """A label containing shell metacharacters is safe: it is written into a
+    comment marker and matched literally, so deletion must still work. The
+    label is not a shell command and must not be rejected by the command
+    blacklist."""
+    from modules.schedule_viewer import ScheduleViewer
+
+    svc = MagicMock()
+    viewer = ScheduleViewer(svc)
+
+    schedule = {
+        "name": "Backup; nightly",
+        "command": "/bin/true",
+        "schedule": "09:30",
+        "cron_line": "30 9 * * 1 /bin/true",
+    }
+
+    canned_crontab = (
+        "# py-tray-command-launcher: 'Backup; nightly'\n30 9 * * 1 /bin/true\n0 7 * * 1 /bin/keep\n"
+    )
+
+    captured = {}
+
+    def fake_run(cmd, **kwargs):
+        result = MagicMock()
+        if cmd[:2] == ["crontab", "-l"]:
+            result.returncode = 0
+            result.stdout = canned_crontab
+            result.stderr = ""
+        elif cmd[0] == "crontab" and isinstance(cmd[1], str) and cmd[1].endswith(".cron"):
+            with open(cmd[1]) as f:
+                captured["written"] = f.read()
+            result.returncode = 0
+            result.stderr = ""
+        else:
+            result.returncode = 0
+            result.stderr = ""
+        return result
+
+    with patch("modules.schedule_viewer.subprocess.run", side_effect=fake_run):
+        viewer._delete_linux_cron_job(schedule)
+
+    written = captured["written"]
+    assert "# py-tray-command-launcher: 'Backup; nightly'" not in written
+    assert "30 9 * * 1 /bin/true" not in written
+    assert "0 7 * * 1 /bin/keep" in written
+
+
+def test_delete_linux_cron_job_accepts_glob_in_cron_line():
+    """Glob metacharacters are allowed in a cron line on POSIX, so deletion
+    must still remove an entry created with them (issue #196)."""
+    from modules.schedule_viewer import ScheduleViewer
+
+    svc = MagicMock()
+    viewer = ScheduleViewer(svc)
+
+    schedule = {
+        "name": "LogWatch",
+        "command": "grep -c . /var/log/*.log",
+        "schedule": "09:30",
+        "cron_line": "30 9 * * 1 grep -c . /var/log/*.log",
+    }
+
+    canned_crontab = (
+        "# py-tray-command-launcher: LogWatch\n"
+        "30 9 * * 1 grep -c . /var/log/*.log\n"
+        "0 7 * * 1 /bin/keep\n"
+    )
+
+    captured = {}
+
+    def fake_run(cmd, **kwargs):
+        result = MagicMock()
+        if cmd[:2] == ["crontab", "-l"]:
+            result.returncode = 0
+            result.stdout = canned_crontab
+            result.stderr = ""
+        elif cmd[0] == "crontab" and isinstance(cmd[1], str) and cmd[1].endswith(".cron"):
+            with open(cmd[1]) as f:
+                captured["written"] = f.read()
+            result.returncode = 0
+            result.stderr = ""
+        else:
+            result.returncode = 0
+            result.stderr = ""
+        return result
+
+    with patch("modules.schedule_viewer.subprocess.run", side_effect=fake_run):
+        viewer._delete_linux_cron_job(schedule)
+
+    written = captured["written"]
+    assert "30 9 * * 1 grep -c . /var/log/*.log" not in written
+    assert "# py-tray-command-launcher: LogWatch" not in written
+    assert "0 7 * * 1 /bin/keep" in written
+
+
+def test_create_then_delete_round_trip_with_glob_command():
+    """A schedule created with a glob-bearing command must survive creation
+    and be removable by the viewer, i.e. the accepted glob syntax is stable
+    across create and delete."""
+    from modules.schedule_creator import ScheduleCreator
+    from modules.schedule_viewer import ScheduleViewer
+
+    svc = MagicMock()
+    creator = ScheduleCreator(svc)
+    viewer = ScheduleViewer(svc)
+    crontab = {"content": ""}
+
+    def fake_run(cmd, **kwargs):
+        result = MagicMock()
+        if cmd[:2] == ["crontab", "-l"]:
+            result.returncode = 0
+            result.stdout = crontab["content"]
+            result.stderr = ""
+        elif cmd[0] == "crontab" and isinstance(cmd[1], str) and cmd[1].endswith(".cron"):
+            with open(cmd[1]) as f:
+                crontab["content"] = f.read()
+            result.returncode = 0
+            result.stderr = ""
+        else:
+            result.returncode = 0
+            result.stderr = ""
+        return result
+
+    cmd_info = {"label": "LogWatch", "command": "grep -c . /var/log/*.log"}
+    with (
+        patch("modules.schedule_creator.sys.platform", "linux"),
+        patch("modules.schedule_creator.subprocess.run", side_effect=fake_run),
+        patch("modules.schedule_viewer.subprocess.run", side_effect=fake_run),
+        patch("modules.schedule_creator.QMessageBox"),
+    ):
+        assert creator.create_schedule(cmd_info, 9, 30, ["Monday"]) is True
+
+        cron_line = "30 9 * * 1 grep -c . /var/log/*.log"
+        assert f"# py-tray-command-launcher: LogWatch\n{cron_line}\n" in crontab["content"]
+
+        viewer._delete_linux_cron_job(
+            {
+                "name": "LogWatch",
+                "command": cmd_info["command"],
+                "schedule": "09:30",
+                "cron_line": cron_line,
+            }
+        )
+
+        assert cron_line not in crontab["content"]
+        assert "# py-tray-command-launcher: LogWatch" not in crontab["content"]
+
+
+@pytest.mark.parametrize(
+    "cron_line",
+    [
+        pytest.param("60 9 * * 1 /bin/true", id="minute-out-of-range"),
+        pytest.param("0 24 * * 1 /bin/true", id="hour-out-of-range"),
+        pytest.param("30 9 * * 8 /bin/true", id="day-out-of-range"),
+        pytest.param("30 9 * * 1", id="too-few-fields"),
+        pytest.param("30 9 * * 1 ", id="empty-command"),
+        pytest.param("30 9 * * 1 /bin/true; rm -rf /", id="command-metacharacter"),
+    ],
+)
+def test_delete_linux_cron_job_rejects_invalid_cron_line(cron_line):
+    """Structural problems (minute/hour/day ranges, field count, empty
+    command) and shell metacharacters in the command must fail before any
+    crontab read or write."""
+    from modules.schedule_viewer import ScheduleViewer
+
+    svc = MagicMock()
+    viewer = ScheduleViewer(svc)
+    schedule = {
+        "name": "MyLabel",
+        "command": "/bin/true",
+        "schedule": "09:30",
+        "cron_line": cron_line,
+    }
+
+    with patch("modules.schedule_viewer.subprocess.run") as mock_run:
+        with pytest.raises(ValueError):
+            viewer._delete_linux_cron_job(schedule)
+
+    mock_run.assert_not_called()
+
+
+def test_delete_windows_task_rejects_glob_task_name():
+    """A Windows task name containing a glob must not reach schtasks /delete."""
     import pytest
 
-    with pytest.raises(ValueError):
-        viewer._delete_linux_cron_job(schedule)
+    from modules.schedule_viewer import ScheduleViewer
+
+    svc = MagicMock()
+    viewer = ScheduleViewer(svc)
+    schedule = {"name": "PyTrayLauncher_Backup_*", "type": "windows_task"}
+
+    with patch("modules.schedule_viewer.subprocess.run") as mock_run:
+        with pytest.raises(ValueError):
+            viewer._delete_windows_task(schedule)
+
+    mock_run.assert_not_called()
+
+
+def test_delete_windows_task_accepts_legacy_name_characters():
+    """Tasks created before the task-name check may contain '"', '/' or ':' and
+    must still be deletable."""
+    from modules.schedule_viewer import ScheduleViewer
+
+    svc = MagicMock()
+    viewer = ScheduleViewer(svc)
+    ok_result = MagicMock(returncode=0, stdout="", stderr="")
+
+    for name in ['PyTrayLauncher_a"b', "PyTrayLauncher_a/b", "PyTrayLauncher_a:b"]:
+        schedule = {"name": name, "type": "windows_task"}
+        with patch("modules.schedule_viewer.subprocess.run", return_value=ok_result) as mock_run:
+            viewer._delete_windows_task(schedule)
+
+        args = mock_run.call_args.args[0]
+        assert args[args.index("/tn") + 1] == name
+
+
+def test_delete_windows_task_accepts_valid_task_name():
+    from modules.schedule_viewer import ScheduleViewer
+
+    svc = MagicMock()
+    viewer = ScheduleViewer(svc)
+    schedule = {"name": "PyTrayLauncher_Backup", "type": "windows_task"}
+    ok_result = MagicMock(returncode=0, stdout="", stderr="")
+
+    with patch("modules.schedule_viewer.subprocess.run", return_value=ok_result) as mock_run:
+        viewer._delete_windows_task(schedule)
+
+    args = mock_run.call_args.args[0]
+    assert args[args.index("/tn") + 1] == "PyTrayLauncher_Backup"

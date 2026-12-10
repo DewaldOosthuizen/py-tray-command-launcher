@@ -22,7 +22,11 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from modules.schedule_creator import ScheduleCreator, _valid_linux_cron_label
+
 logger = logging.getLogger(__name__)
+
+_ENTRY_NOT_FOUND_MESSAGE = "Scheduled entry not found in crontab; nothing was deleted"
 
 
 class ScheduleViewer:
@@ -366,7 +370,7 @@ class ScheduleViewer:
         task_name = schedule.get("name")
         from modules.schedule_creator import ScheduleCreator
 
-        if not task_name or not ScheduleCreator.validate_command(str(task_name)):
+        if not task_name or not ScheduleCreator.validate_task_name_for_deletion(str(task_name)):
             raise ValueError("Invalid task name")
         subprocess.run(
             ["schtasks", "/delete", "/tn", task_name, "/f"],
@@ -376,41 +380,64 @@ class ScheduleViewer:
         )
 
     def _delete_linux_cron_job(self, schedule):
-        """Delete a Linux cron job from the current user's crontab (never uses pkexec)."""
-        result = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
-        current_crontab = result.stdout if result.returncode == 0 else ""
+        """Delete a Linux cron job from the current user's crontab (never uses pkexec).
 
-        comment_marker = f"# py-tray-command-launcher: {shlex.quote(str(schedule.get('name')))}"
-        target_cron_line = schedule.get("cron_line", "")
-
-        from modules.schedule_creator import ScheduleCreator
-
-        if schedule.get("name") and not ScheduleCreator.validate_command(str(schedule.get("name"))):
+        Raises ValueError if the label or cron line is invalid, if the
+        crontab cannot be read (any exit code other than 0 or 1), or if the
+        marker+cron_line pair is not present (exit code 1, meaning no crontab,
+        counts as not found). The crontab is left untouched on every failure.
+        """
+        label = schedule.get("name")
+        if not label or not _valid_linux_cron_label(label):
             raise ValueError("Invalid task name")
-        if target_cron_line and not ScheduleCreator._validate_cron_expression(target_cron_line):
+
+        target_cron_line = schedule.get("cron_line") or ""
+        if not target_cron_line:
             raise ValueError("Invalid cron line")
+        if not ScheduleCreator._validate_cron_expression(target_cron_line):
+            raise ValueError("Invalid cron line")
+
+        result = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+        if result.returncode != 0:
+            if result.returncode == 1:
+                # `crontab -l` exits 1 when the user has no crontab. The stored
+                # entry cannot be present, so fail without rewriting anything
+                # instead of treating a non-zero exit as empty output.
+                raise ValueError(_ENTRY_NOT_FOUND_MESSAGE)
+            # Any other non-zero exit (permission, cron service, ...) is a read
+            # failure, not an empty crontab — same contract as _create_linux_cron.
+            raise ValueError(
+                f"Failed to read crontab: {result.stderr.strip() or 'crontab -l failed'}"
+            )
+
+        current_crontab = result.stdout
+
+        comment_marker = f"# py-tray-command-launcher: {shlex.quote(str(label))}"
 
         # Remove the comment + cron line pair that matches BOTH the marker
         # and the stored cron_line. The marker is buffered (held back from
         # output) until the following cron line is verified — if the cron
-        # line does not match target_cron_line (and a target is specified),
-        # both the marker and cron line are preserved so that entries sharing
-        # the same label are not corrupted. This is required in the edit flow
-        # where a newly-created entry shares the same comment marker as the
-        # old entry being deleted.
+        # line does not match target_cron_line, both the marker and cron
+        # line are preserved so that entries sharing the same label are not
+        # corrupted. This is required in the edit flow where a newly-created
+        # entry shares the same comment marker as the old entry being
+        # deleted.
         lines = current_crontab.split("\n")
         new_lines = []
         pending_marker = None
+        removed = False
         for line in lines:
             stripped = line.strip()
             if pending_marker is not None:
                 if stripped and not stripped.startswith("#"):
                     # This is the cron line following the buffered marker.
-                    if target_cron_line and stripped != target_cron_line:
+                    if stripped != target_cron_line:
                         # Not our target entry — preserve both marker and cron line.
                         new_lines.append(pending_marker)
                         new_lines.append(line)
-                    # else: matches target (or no target specified) — drop both.
+                    else:
+                        # Matches the stored entry — drop both.
+                        removed = True
                     pending_marker = None
                 elif stripped.startswith("#") and stripped == comment_marker:
                     # Another marker for the same label — flush pending marker,
@@ -437,6 +464,12 @@ class ScheduleViewer:
         # no cron line following it).
         if pending_marker is not None:
             new_lines.append(pending_marker)
+
+        if not removed:
+            # Nothing matched the marker+cron_line pair. Rewriting the crontab
+            # unchanged would report success while leaving the entry in place,
+            # so fail instead of letting the caller claim a successful delete.
+            raise ValueError(_ENTRY_NOT_FOUND_MESSAGE)
 
         new_crontab = "\n".join(new_lines)
 

@@ -230,16 +230,46 @@ Schedule any command to run automatically at a specific time on selected days of
 
 Open **View Schedules** to see a list of all scheduled commands. Remove a schedule from this dialog to delete the corresponding cron entry.
 
+On Linux, deletion matches the schedule's stored `cron_line` against the
+crontab line that follows its `# py-tray-command-launcher: <label>` comment
+marker. Both must match exactly: a manual edit to the crontab, a blank line
+between the marker and the cron line, or a stale entry means nothing was
+removed and the dialog reports "Scheduled entry not found in crontab;
+nothing was deleted". The crontab is not rewritten in that case. On Windows
+the task is removed with `schtasks /delete` after its task name passes
+`validate_task_name_for_deletion`.
+
 ### Safe scheduling
 
 Scheduled command payloads are validated before being handed to the scheduler.
-The command is tokenized and shell control operators are rejected
-(`;`, `&`, `|`, `$`, backticks, parentheses, braces, redirections, glob
-characters, backslashes and newlines). Multi-token payloads such as
-`echo hello` or `python script.py` are accepted; the command is **not**
-shell-quoted, so it runs as a normal argv command. Task names and comment
-markers passed to the scheduler are the only scheduler-facing strings escaped
-with `shlex.quote`.
+The raw command string is scanned character by character, and shell control
+operators and substitution are rejected (`;`, `&`, `|`, `$`, backticks,
+parentheses, braces, redirections and newlines/CR). Backslashes are rejected
+on POSIX because they are shell escape characters, but accepted on Windows
+where they separate path components. The history-expansion token `!` is also
+rejected. Path-name glob metacharacters (`*`, `?`, `[`, `]`) are allowed:
+they are pathname expansion operators and are not injection vectors. Because
+the scan runs on the raw string before `shlex.split`, quoted metacharacters
+such as `echo 'a;b'` are rejected too,
+even though the shell would treat them literally; supporting them would
+require tokenization-aware validation. Multi-token payloads such as
+`echo hello` or `python script.py` are accepted. The command is **not**
+shell-quoted, so the scheduler's shell interprets the command line (Linux cron
+runs it via `/bin/sh -c`; on Windows the command line is registered verbatim
+with `schtasks /tr`). On Linux the task label is embedded in a
+`shlex.quote`d comment marker, and a label containing control characters is
+rejected before the crontab is written. Windows task names are validated with
+`validate_task_name` and passed to `schtasks` as a single argv element, never
+shell-quoted: `*` and `?` are safe glob characters in a command but are not
+valid in a Windows task name, so a label containing them cannot be scheduled
+as a Windows task. Deletion uses
+`validate_task_name_for_deletion`, which allows `"`, `/` and `:` so tasks created
+before that check existed can still be removed; `*` and `?` remain rejected there.
+A task name containing globs may already exist: names were validated with
+`validate_command` between 46fb51d and 535a8af, and a hand-edited `commands.json`
+can contain them. Such legacy tasks are not deleted through the app because
+schtasks might expand wildcards and delete more than one task (that behavior
+could not be verified here), so they must be deleted outside the app.
 
 ---
 

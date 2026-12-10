@@ -186,11 +186,23 @@ The environment variable always takes precedence over the value in `settings.jso
 ## Safe scheduling
 
 Scheduled command payloads are validated by `ScheduleCreator.validate_command`
-before being handed to the scheduler. Shell control operators
-(`;`, `&`, `|`, `$`, backticks, `()`, `{}`, `<>`, `*`, `?`, `\`, `!`,
-and newlines/CR) are rejected. The command payload is **not** shell-quoted,
-so it runs as a normal argv command. Task names and comment markers are the
-only scheduler-facing strings escaped with `shlex.quote`.
+before being handed to the scheduler. The raw command string is scanned
+before tokenization; shell control operators and substitution are rejected
+(`;`, `&`, `|`, `$`, backticks, parentheses, braces, redirections and
+newlines/CR). Backslashes are rejected on POSIX because they are shell
+escape characters, but accepted on Windows where they separate path
+components; the history-expansion token `!` is also rejected. Path-name
+glob metacharacters (`*`, `?`, `[`, `]`) are allowed: they are pathname
+expansion operators, not injection vectors. Because the scan runs on the
+raw string before `shlex.split`, quoted metacharacters such as `echo 'a;b'`
+are rejected too, even though the shell would treat them literally;
+supporting them would require tokenization-aware validation. The
+command payload is **not** shell-quoted, so the scheduler's shell interprets
+the command line (Linux cron runs it via `/bin/sh -c`; on Windows the
+command line is registered verbatim with `schtasks /tr`). On Linux the task
+label is embedded in a `shlex.quote`d comment marker and control characters
+are rejected before the crontab is written; Windows task names are validated
+and passed to `schtasks` as a single argv element (never shell-quoted).
 
 
 ### Windows (schtasks)
@@ -217,7 +229,11 @@ Day/time variations: `/d` accepts comma-separated day abbreviations (`MON`..`SUN
 Placeholders and fields:
 
 - `/tn` — task name derived from the command label (`PyTrayLauncher_<Label>`),
-  spaces replaced with underscores; must pass `validate_command`.
+  spaces replaced with underscores; must pass `validate_task_name`, which rejects
+  the Windows reserved characters `< > : " / \ | ? *` and control characters. A
+  label containing glob characters such as `*` or `?` therefore cannot be
+  scheduled as a Windows task, even though those characters are allowed in the
+  command itself.
 - `/tr` — the command string exactly as stored in `commands.json` (must not
   contain rejected shell-control characters; not shell-quoted).
 - `/sc weekly` — fixed schedule type.
@@ -228,6 +244,13 @@ Placeholders and fields:
 Limitations:
 
 - Commands cannot use shell operators (`;`, `&`, `|`, etc.); see `ScheduleCreator.validate_command`.
+- Backslashes are rejected in POSIX commands (they are POSIX escape characters)
+  but accepted in Windows command lines, where they separate path components.
+- Task names are validated separately by `ScheduleCreator.validate_task_name`
+  and reject the Windows reserved characters, including `*` and `?`. The
+  deletion path uses `ScheduleCreator.validate_task_name_for_deletion`, which
+  additionally allows `"`, `/` and `:` so tasks created before that check
+  existed can still be removed; `*` and `?` remain rejected there.
 - `{promptInput}` is not expanded for scheduled entries; the command runs verbatim.
 - Only weekly schedules are supported.
 - Creating tasks may require appropriate privileges depending on system policy.

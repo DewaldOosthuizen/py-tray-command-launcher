@@ -6,10 +6,44 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import unicodedata
 
 from PyQt6.QtWidgets import QDialog, QMessageBox
 
 logger = logging.getLogger(__name__)
+
+# Characters Windows rejects in scheduled-task names. These are checked
+# separately from the command blacklist because "*" and "?" are legitimate
+# glob characters in a shell command but invalid in a task name.
+_WINDOWS_TASK_NAME_FORBIDDEN = set('<>:"/\\|?*')
+
+# The same rules for deleting a task, minus the characters that the task-name
+# check only started rejecting with the glob fix (", /, :). Tasks created
+# before that fix may contain them and must stay deletable; deletion passes
+# the name to schtasks as a single argv element, so schtasks decides whether
+# it exists. '*' and '?' stay rejected even though a task containing them may
+# exist: _create_windows_task validated names with validate_command between
+# 46fb51d and 535a8af, so glob characters were accepted then, and a
+# hand-edited commands.json can contain them. Deleting them is blocked
+# conservatively because schtasks might expand wildcards and delete more than
+# one task, but that behavior could not be verified on this platform; such
+# legacy tasks must be deleted outside the app.
+_WINDOWS_TASK_NAME_DELETION_FORBIDDEN = _WINDOWS_TASK_NAME_FORBIDDEN - {'"', "/", ":"}
+
+
+def _valid_linux_cron_label(name: str) -> bool:
+    """Return True if *name* can be embedded in a crontab comment marker.
+
+    The label is only written into a comment and matched literally, so shell
+    metacharacters such as ';', '$' or '`' are allowed and do not need the
+    shell-command blacklist. Newlines, carriage returns and other Unicode
+    control characters (Cc category, including DEL and C1) are rejected
+    because they would corrupt the crontab structure and the marker
+    comparison.
+    """
+    if not isinstance(name, str) or not name.strip():
+        return False
+    return all(unicodedata.category(ch) != "Cc" for ch in name)
 
 
 class ScheduleCreator:
@@ -44,7 +78,11 @@ class ScheduleCreator:
         """Create a scheduled task based on the platform."""
         try:
             command = command_info.get("command", "")
-            if not self.validate_command(command):
+            # Windows command lines use backslashes as path separators; POSIX
+            # shells treat them as escape characters, so the blacklist stays
+            # strict there.
+            allow_backslash = sys.platform == "win32"
+            if not self.validate_command(command, allow_backslash=allow_backslash):
                 QMessageBox.critical(
                     None,
                     "Error",
@@ -63,8 +101,8 @@ class ScheduleCreator:
         task_name = f"PyTrayLauncher_{command_info['label'].replace(' ', '_')}"
         from modules.schedule_creator import ScheduleCreator
 
-        if not ScheduleCreator.validate_command(task_name):
-            raise ValueError("Invalid task name")
+        if not ScheduleCreator.validate_task_name(task_name):
+            raise ValueError("Task name contains characters that are not allowed on Windows")
         command = command_info["command"]
 
         # Convert days to Windows format
@@ -126,6 +164,20 @@ class ScheduleCreator:
     def _create_linux_cron(self, command_info, hour, minute, selected_days):
         """Create a Linux cron job in the current user's crontab (never uses pkexec/sudo)."""
         command = command_info["command"]
+        label = command_info["label"]
+
+        # Validate the label before it is embedded in the comment marker: a
+        # newline, CR or control character would split the marker into a stray
+        # crontab line that the deletion helper refuses to match, leaving the
+        # entry unremovable through the app.
+        if not _valid_linux_cron_label(label):
+            logger.error("Rejected invalid schedule label: %r", label)
+            QMessageBox.critical(
+                None,
+                "Error",
+                "Invalid schedule name: it must not contain control characters",
+            )
+            return False
 
         if not self.validate_command(command):
             QMessageBox.critical(
@@ -171,7 +223,7 @@ class ScheduleCreator:
             current_crontab = result.stdout if result.returncode == 0 else ""
             logger.debug("Current crontab read (%d lines)", current_crontab.count("\n"))
 
-            comment = f"# py-tray-command-launcher: {shlex.quote(command_info['label'])}"
+            comment = f"# py-tray-command-launcher: {shlex.quote(label)}"
             new_crontab = current_crontab.rstrip("\n") + "\n" + comment + "\n" + cron_entry + "\n"
 
             with tempfile.NamedTemporaryFile(mode="w", delete=False, suffix=".cron") as f:
@@ -326,24 +378,120 @@ class ScheduleCreator:
         return True
 
     @staticmethod
-    def validate_command(command) -> bool:
+    def validate_command(command, allow_backslash: bool = False) -> bool:
+        """Return True if *command* is safe to schedule as a shell command.
+
+        The payload must be a non-empty string without newlines or carriage
+        returns. Before tokenization it is scanned for the rejected characters:
+        semicolon, ampersand, pipe, dollar, backtick, parentheses, braces,
+        angle brackets, exclamation mark and, unless *allow_backslash* is set,
+        backslash. ``*``, ``?``, ``[`` and ``]`` are pathname glob
+        metacharacters and are allowed: the scheduler's shell performs the
+        expansion at execution time, so they are not injection operators.
+
+        Backslash is rejected on POSIX because it is a shell escape character
+        and can change how the raw scan relates to what the shell actually
+        executes. Windows command lines use backslash as a path separator and
+        do not treat it as an escape, so callers on Windows pass
+        *allow_backslash*; the other control operators remain rejected there.
+
+        The command must also tokenize successfully and produce at least one
+        token. On POSIX the token stream is built with
+        ``shlex.split(command, posix=True)``; when *allow_backslash* is set
+        it is built with ``posix=False`` instead, because POSIX mode treats
+        backslash as an escape character and would raise ``ValueError`` for a
+        valid Windows command line whose argument ends in a separator
+        (for example ``cmd /c dir C:\\``).
+
+        Validation is a conservative raw-character blacklist applied before
+        tokenization, so a quoted metacharacter (for example
+        ``echo 'a;b'``) is rejected even though the shell would treat it as a
+        literal; tokenization-aware parsing would be required to support that.
+
+        Note: this validates a *command*, not a task name. Task names are
+        checked with :meth:`validate_task_name`, because Windows reserved
+        characters such as ``*`` and ``?`` are legitimate glob characters in
+        a command but invalid in a scheduled-task name.
+        """
         if not isinstance(command, str) or not command.strip():
             return False
         if "\n" in command or "\r" in command:
             return False
-        rejected = set("; &|$`(){ }<> *?!\\")
-        # Remove accidental space
-        rejected.discard(" ")
+        rejected = set(";&|$`(){}<>!")
+        if not allow_backslash:
+            rejected.add("\\")
         for ch in command:
             if ch in rejected:
                 return False
         try:
-            tokens = shlex.split(command, posix=True)
+            # POSIX mode treats backslash as an escape character, so a valid
+            # Windows command line ending in a separator would raise ValueError
+            # and be wrongly rejected. There backslash is a literal path
+            # separator, so tokenize without escapes.
+            tokens = shlex.split(command, posix=not allow_backslash)
         except ValueError:
             return False
         if not tokens:
             return False
         return True
+
+    @staticmethod
+    def _task_name_allowed(name, forbidden: set) -> bool:
+        """Return True if *name* is non-blank and free of forbidden characters.
+
+        Rejects newlines, carriage returns and any Unicode control character
+        (the Cc category, which covers C0 controls, DEL and C1 controls).
+        """
+        if not isinstance(name, str) or not name.strip():
+            return False
+        if any(unicodedata.category(ch) == "Cc" for ch in name):
+            return False
+        return not any(ch in name for ch in forbidden)
+
+    @staticmethod
+    def validate_task_name(name) -> bool:
+        """Return True if *name* is acceptable as a Windows scheduled-task name.
+
+        Task names reject the Windows reserved characters ``< > : " / \\ | ? *``
+        and control characters, and must be non-blank. This is intentionally
+        stricter than :meth:`validate_command` for ``*`` and ``?``: those are
+        safe glob characters in a command line but are not valid in a task name.
+
+        Args:
+            name: The candidate task name (typically ``PyTrayLauncher_<label>``).
+
+        Returns:
+            True when *name* can be passed to ``schtasks /tn``.
+        """
+        return ScheduleCreator._task_name_allowed(name, _WINDOWS_TASK_NAME_FORBIDDEN)
+
+    @staticmethod
+    def validate_task_name_for_deletion(name) -> bool:
+        """Return True if *name* may be passed to ``schtasks /delete /tn``.
+
+        Creation is stricter because a rejected name would leave the user with
+        a task schtasks cannot manage. Deletion only hands a name that was
+        already stored to schtasks, which decides whether it exists; the name
+        travels as a single argv element, so shell metacharacters are not
+        reinterpreted. ``"``, ``/`` and ``:`` are deliberately allowed here
+        because tasks created before :meth:`validate_task_name` existed may
+        contain them, and rejecting them on this path would make those tasks
+        undeletable. ``*`` and ``?`` stay rejected even though a name
+        containing them can exist: ``_create_windows_task`` validated names
+        with :meth:`validate_command` between 46fb51d and 535a8af, so glob
+        characters were accepted then, and a hand-edited commands.json can
+        contain them. Deleting them is blocked conservatively because
+        schtasks might expand wildcards and delete more than one task, but
+        that behavior could not be verified on this platform; such legacy
+        tasks must be deleted outside the app.
+
+        Args:
+            name: The stored task name, typically ``PyTrayLauncher_<label>``.
+
+        Returns:
+            True when *name* can be passed to ``schtasks /delete /tn``.
+        """
+        return ScheduleCreator._task_name_allowed(name, _WINDOWS_TASK_NAME_DELETION_FORBIDDEN)
 
     @staticmethod
     def _human_cron(minute: int, hour: int, days: list) -> str:
